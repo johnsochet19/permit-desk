@@ -13,6 +13,8 @@
 .nf-page .nf-list{border:1px solid var(--line);border-radius:var(--r)}
 #pop{width:min(420px,calc(100vw - 32px))}
 @media (max-width:720px){.bell-l{display:none}}
+.tj{display:inline-flex;align-items:center;gap:6px}.tj small{font-family:var(--font,inherit);font-size:11px}.tj.wait{border-style:dashed}.tj.wait small{color:#b45309}.tj.found small{color:#15803d}
+.tj-x{border:0;background:none;color:var(--muted);cursor:pointer;padding:0 2px;font-size:11px;line-height:1}.tj-x:hover{color:var(--bad,#dc2626)}
 </style></head><body>
 <title>Permit Desk</title>
 <meta name="claude:viewport-fit-sides" content="cover">
@@ -1410,12 +1412,14 @@ const nz=v=>String(v??'').replace(/^0+(?=\d)/,'').trim();
 async function pullNyc(pid,quiet){
   const p=S.projects[pid]; if(!p) return;
   let bin=(p.bin||'').trim(), boro=p.borough||'', block=nz(p.block), lot=nz(p.lot);
-  if(!bin && !(boro&&block&&lot)) { if(!quiet) toast('Enter a BIN, or the borough with block and lot.'); return; }
+  const tracked=(p.trackedJobs||[]).map(t=>t.job).filter(Boolean);
+  const hasLoc=!!(bin || (boro&&block&&lot));
+  if(!hasLoc && !tracked.length) { if(!quiet) toast('Enter a BIN, or the borough with block and lot, or add a job number to track.'); return; }
   if(S.nycBusy){ if(!quiet) toast('Already pulling NYC data. One moment.'); return; }
   S.nycBusy=pid; render(); if(!quiet) toast('Pulling NYC data…');
   try{
     const where=bin?`bin='${sq(bin)}'`:`upper(borough)='${sq(boro.toUpperCase())}' AND block='${sq(block)}' AND lot='${sq(lot)}'`;
-    let fil=await soda('w9ak-ipjd',{'$where':where,'$order':'filing_date DESC','$limit':'300'});
+    let fil=hasLoc?await soda('w9ak-ipjd',{'$where':where,'$order':'filing_date DESC','$limit':'300'}):[];
     let binFixed='';
     if(!fil.length && bin && boro && block && lot && BORO_CODE[boro]){
       const bbl0=BORO_CODE[boro]+block.padStart(5,'0')+lot.padStart(4,'0');
@@ -1434,6 +1438,13 @@ async function pullNyc(pid,quiet){
       bin?soda('kfp4-dz4h',{'$where':`bin='${sq(bin)}'`,'$order':'filing_date DESC','$limit':'200'}).catch(()=>[]):[],   // DOB NOW: Build – Elevator
     ]);
     const d10=v=>(v||'').slice(0,10), nm=(...a)=>a.filter(Boolean).join(' ').replace(/\s+/g,' ').trim();
+    // Job numbers you entered by hand: look each one up by number too, so a new filing shows up even before it is linked to the building's BIN.
+    const seenJ=new Set([...fil,...elec,...elev].map(x=>jobBase(x.job_filing_number||x.job_number)));
+    const missing=[...new Set(tracked.map(jobBase).filter(j=>j&&!seenJ.has(j)))];
+    if(missing.length){ const w=missing.map(j=>`starts_with(job_filing_number,'${sq(j)}')`).join(' OR ');
+      const [f2,e2,v2]=await Promise.all([soda('w9ak-ipjd',{'$where':w,'$limit':'200'}).catch(()=>[]),soda('dm9a-ab7w',{'$where':w,'$limit':'200'}).catch(()=>[]),soda('kfp4-dz4h',{'$where':w,'$limit':'200'}).catch(()=>[])]);
+      fil=fil.concat(f2); elec.push(...e2); elev.push(...v2);
+      if(!bin){ const b0=(f2[0]||e2[0]||v2[0]||{}).bin; if(b0) bin=b0; } }
     const elecF=elec.map(x=>({n:x.job_filing_number||x.job_number,st:x.filing_status||'',type:'Electrical',work:'Electrical — '+(x.job_description||'').trim(),filed:d10(x.filing_date),status:d10(x.permit_issued_date||x.filing_date),issued:d10(x.permit_issued_date),expires:d10(x.completion_date),applicant:x.firm_name||nm(x.applicant_first_name,x.applicant_last_name),cost:''}));
     const elevF=elev.map(x=>({n:x.job_filing_number||x.job_number,st:x.filing_status||'',type:'Elevator',work:'Elevator — '+[x.elevatordevicetype,x.filingstatus_or_filingincludes].filter(Boolean).join(', '),filed:d10(x.filing_date),status:d10(x.signedoff_date||x.permit_entire_date||x.filing_date),issued:d10(x.permit_entire_date),expires:'',applicant:x.applicant_businessname||nm(x.applicant_firstname,x.applicant_lastname),cost:''}));
     const L=pl[0]||{};
@@ -1444,6 +1455,9 @@ async function pullNyc(pid,quiet){
       ecb:{open:ecbOpen.length,total:+(ecbAll[0]?.n||0),list:ecbOpen.slice(0,10).map(v=>({n:v.ecb_violation_number,type:v.violation_type||'',issued:v.issue_date||'',due:v.balance_due||'',desc:(v.violation_description||'').slice(0,140)}))},
       dobOpen:+(dobv[0]?.n||0)};
     const patch={nyc,...stamp()};
+    if(tracked.length){ const known=new Set(nyc.filings.map(f=>jobBase(f.n))); const now=new Date().toISOString(); let ch=false;
+      const tj=(p.trackedJobs||[]).map(t=>{ if(!t.foundAt && known.has(jobBase(t.job))){ ch=true; return {...t,foundAt:now}; } return t; });
+      if(ch) patch.trackedJobs=tj; }
     if((!p.bin||binFixed)&&bin) patch.bin=bin; if(!p.block&&block) patch.block=block; if(!p.lot&&lot) patch.lot=lot; if(!p.borough&&boro&&BORO_CODE[boro]) patch.borough=boro;
     if(!p.address&&nyc.building?.address) patch.address=nyc.building.address.replace(/\b\w+/g,w=>w[0]+w.slice(1).toLowerCase());
     S.nycBusy=null;
@@ -1457,7 +1471,8 @@ async function pullNyc(pid,quiet){
 let autoNycDone=false;
 async function autoNyc(){
   if(autoNycDone || !canWrite || !S.ready.projects || !S.ready.records || !S.ready.config) return; autoNycDone=true;
-  const old=Object.entries(S.projects||{}).filter(([,p])=>p && p.status!=='Archived' && (p.bin||(p.borough&&p.block&&p.lot)) && (!p.nyc || Date.now()-Date.parse(p.nyc.pulledAt||0)>20*3600e3));
+  const waiting=p=>(p.trackedJobs||[]).some(t=>!t.foundAt);
+  const old=Object.entries(S.projects||{}).filter(([,p])=>p && p.status!=='Archived' && (p.bin||(p.borough&&p.block&&p.lot)||waiting(p)) && (!p.nyc || Date.now()-Date.parse(p.nyc.pulledAt||0)>(waiting(p)?4:20)*3600e3));
   for(const [pid] of old){ try{ await pullNyc(pid,true); }catch(e){} }
 }
 // DOB NOW filing status -> tracker status
@@ -1478,23 +1493,29 @@ const cap1=s=>String(s||'').replace(/\b\w/g,c=>c.toUpperCase());
 async function syncNycRecords(pid,nyc){
   const p=S.projects[pid]; let added=0, updated=0;
   const byNum={}; recs().filter(r=>r.projectId===pid).forEach(r=>{ [r.officialId,r.applicationNo].forEach(v=>{ const k=String(v||'').toUpperCase().trim(); if(k) byNum[k]=byNum[k]||r.id; }); [r.officialId,r.applicationNo,r.name].forEach(v=>{ (String(v||'').toUpperCase().match(/[A-Z]\d{8}-[A-Z]\d{1,3}/g)||[]).forEach(x=>{ byNum[x]=byNum[x]||r.id; }); }); });
+  // Placeholders for job numbers you entered by hand (only the bare job number, e.g. M01234567) take the first DOB filing found under that job.
+  const waitBase={}; recs().filter(r=>r.projectId===pid&&r.source==='tracked'&&r.waitingDob).forEach(r=>{ const b=jobBase(r.officialId||r.jobNo); if(b && String(r.officialId||'').toUpperCase()===b) waitBase[b]=r.id; });
   const permByJob={}; (nyc.permits||[]).forEach(x=>{ const k=String(x.job||'').toUpperCase(); if(k && (!permByJob[k] || (x.issued||'')>(permByJob[k].issued||''))) permByJob[k]=x; });
   for(const f of nyc.filings||[]){
     const num=String(f.n||'').toUpperCase(); if(!num) continue;
     const st=dobToStatus(f.st), pm=permByJob[num];
-    const id=byNum[num]||(/-EL$/.test(num)?null:byNum[(num.match(/[A-Z]\d{8}-[A-Z]\d{1,3}/)||[''])[0]]);
+    const id=byNum[num]||(/-EL$/.test(num)?null:byNum[(num.match(/[A-Z]\d{8}-[A-Z]\d{1,3}/)||[''])[0]])||waitBase[jobBase(num)];
     if(id){
       const r=S.records[id]; if(!r) continue;
       const patch={}, hist=[];
       if(r.dobStatus!==f.st){ patch.dobStatus=f.st; patch.dobStatusDate=f.status||'';
         // Follow DOB when its status actually changed (or the record came from NYC data); a status your team set by hand is kept until DOB moves.
-        if((r.source==='nyc' || r.dobStatus) && r.currentStatus!==st){ patch.currentStatus=st; hist.push(H('Changed',{field:'currentStatus',from:r.currentStatus||'',to:st,note:'DOB NOW: '+f.st})); }
+        if((r.source==='nyc' || r.source==='tracked' || r.dobStatus) && r.currentStatus!==st){ patch.currentStatus=st; hist.push(H('Changed',{field:'currentStatus',from:r.currentStatus||'',to:st,note:'DOB NOW: '+f.st})); }
         else hist.push(H('Note',{note:'DOB NOW status: '+f.st}));
       }
+      if(r.source==='tracked' && r.waitingDob){ patch.waitingDob=false; if(r.autoName){ const w=f.work?cap1(f.work):(f.type||''); if(w){ patch.name=`${w} — ${num}`; patch.autoName=false; } }
+        if(r.officialId && r.officialId!==num && jobBase(r.officialId)===r.officialId) patch.officialId=num;
+        hist.push(H('Note',{note:'Found on DOB NOW: '+num})); }
       if(!r.officialId){ patch.officialId=num; } if(!r.jobNo){ patch.jobNo=jobBase(num); } if(!r.bin && nyc.bin){ patch.bin=nyc.bin; }
       if(!r.dInitialFiling && f.filed) patch.dInitialFiling=f.filed;
       const iss=pm?.issued||f.issued||'', exp=pm?.expires||f.expires||'';
       if(iss && !r.dIssue) patch.dIssue=iss; if(exp && r.dExpiration!==exp && (!r.dExpiration || exp>r.dExpiration)) patch.dExpiration=exp;
+      Object.keys(waitBase).forEach(k=>{ if(waitBase[k]===id) delete waitBase[k]; }); if(patch.officialId) byNum[String(patch.officialId).toUpperCase()]=id;
       if(Object.keys(patch).length){ await recUpdate(id,patch,hist); updated++; }
       continue;
     }
@@ -1512,6 +1533,28 @@ async function syncNycRecords(pid,nyc){
 }
 function jobBase(n){ return String(n||'').toUpperCase().match(/[A-Z]\d{8}/)?.[0]||''; }
 function recByJob(pid){ const m={}; recs().filter(r=>r.projectId===pid).forEach(r=>[r.jobNo,r.officialId,r.applicationNo,r.relatedJob,r.name].forEach(v=>{ const s=String(v||'').toUpperCase(); const full=s.match(/[A-Z]\d{8}-[A-Z]\d{1,3}/g)||[]; full.forEach(x=>m[x]=m[x]||r.id); const b=jobBase(s); if(b) m[b]=m[b]||r.id; })); return m; }
+// Job numbers you received (e.g. from the expediter) that DOB NOW may not show yet. Each gets a record right away;
+// every NYC pull looks it up by number, and once DOB has it the record fills in and follows DOB's status.
+const JOB_RE=/^[A-Z]\d{8}(-[A-Z]{1,2}\d{0,3})?$/;
+const WORK_ABBR={GC:'General Construction',MS:'Mechanical Systems',ME:'Mechanical Systems',PL:'Plumbing',FP:'Fire Protection (Sprinkler)',SP:'Sprinkler',SD:'Standpipe',ST:'Structural',SOE:'Support of Excavation',FO:'Foundation',EL:'Electrical',BEC:'Electrical (BEC)',EQ:'Construction Equipment',SF:'Scaffold',SH:'Sidewalk Shed',FN:'Construction Fence',SG:'Sign',CC:'Curb Cut',AN:'Antenna',BL:'Boiler',FA:'Fire Alarm',EA:'Earthwork',PAA:'PAA / amendment'};
+// "M01493262-I1 GC, -S1 MS, -S2 PL, -S3 FP" -> four job numbers, each with its work type. A line that starts with just "-S1" reuses the job number before it.
+function parseJobs(text,note){ const out=[], bad=[]; let base='';
+  String(text||'').split(/[,;\n]+/).map(x=>x.trim()).filter(Boolean).forEach(part=>{
+    const m=part.toUpperCase().match(/^([A-Z]\d{8})?\s*(-\s*[A-Z]{1,2}\d{0,3})?\b\s*(.*)$/);
+    const b=m&&m[1]?m[1]:(m&&m[2]?base:''); if(!m||!b){ bad.push(part); return; } base=b;
+    const job=b+(m[2]?m[2].replace(/\s+/g,''):''); const raw=m[3]?part.slice(part.length-m[3].length).trim():'';
+    const lab=raw?(raw.split(/\s*[/+&]\s*|\s+/).every(w=>WORK_ABBR[w.toUpperCase()])?raw.split(/\s*[/+&]\s*|\s+/).map(w=>WORK_ABBR[w.toUpperCase()]).join(' + '):raw):'';
+    if(!JOB_RE.test(job)) bad.push(part); else if(!out.some(o=>o.job===job)) out.push({job,note:lab||note||''}); });
+  return {out,bad}; }
+function normJob(v){ return String(v||'').toUpperCase().replace(/\s+/g,'').replace(/[–—]/g,'-'); }
+function trackBox(pid,p,bare){
+  const t=(p.trackedJobs||[]); const wait=t.filter(x=>!x.foundAt), found=t.filter(x=>x.foundAt);
+  const chip=x=>`<span class="chip mono tj ${x.foundAt?'found':'wait'}" title="${esc(x.note||'')}${x.foundAt?' · found on DOB NOW '+fmtDT(x.foundAt):' · added '+fmtDT(x.addedAt)+' · not on DOB NOW yet'}">${esc(x.job)} <small>${x.foundAt?'on DOB':'waiting for DOB'}</small>${canWrite?`<button type="button" class="tj-x" data-act="untrackJob" data-id="${pid}" data-job="${esc(x.job)}" aria-label="Stop tracking ${esc(x.job)}">✕</button>`:''}</span>`;
+  return `${bare?'':'<div class="flab" style="margin-top:12px">Track a job number</div>'}
+  ${canWrite?`<div class="row tj-add" style="gap:6px;flex-wrap:wrap"><input id="tj_num_${pid}" class="mono" type="text" placeholder="e.g. M01493262-I1 GC, -S1 MS, -S2 PL, -S3 FP" autocomplete="off" style="flex:3 1 260px;min-width:0"><input id="tj_note_${pid}" type="text" placeholder="Default label (optional)" style="flex:1 1 150px;min-width:0"><button type="button" class="btn sm" data-act="trackJob" data-id="${pid}">Add and track</button></div>
+  <small class="muted" style="display:block;margin-top:4px">Got a job number that isn't on DOB NOW yet? Add it here, one or several at once. Put the work type after each number (GC, MS, PL, FP, ST, EL…), and start the next one with just its suffix (-S1) to reuse the same job. Each shows on the project now and fills in by itself once DOB has it (checked on every pull, every 4 hours while waiting).</small>`:''}
+  ${t.length?`<div class="chips" style="margin-top:6px">${wait.map(chip).join('')}${found.map(chip).join('')}</div>`:''}`;
+}
 function projSetupCard(pid,p,live){
   const n=p.nyc; const b=n?.building; const hid=new Set(p.hiddenJobs||[]);
   const all=recs().filter(r=>r.projectId===pid); const per={};
@@ -1520,6 +1563,7 @@ function projSetupCard(pid,p,live){
   const row=(k,v)=>v?`<div class="kv2"><span>${k}</span><b>${v}</b></div>`:'';
   return `<section class="dc"><header><h3>Project setup</h3></header>
   <div class="kvs">${row('Address',esc(p.address||b?.address||''))}${row('BIN',p.bin?`<span class="mono">${esc(p.bin)}</span>`:'<span class="muted">not set</span>')}${row('Block / lot',(p.block||p.lot)?`<span class="mono">${esc([p.borough,p.block&&'Block '+p.block,p.lot&&'Lot '+p.lot].filter(Boolean).join(' · '))}</span>`:'<span class="muted">not set</span>')}
+  ${row('Space',esc(p.space||''))}${row('Filed as',esc([p.type,p.occupancy&&'Occ. '+p.occupancy,p.codeYear,p.constrClass].filter(Boolean).join(' · ')))}
   ${b?row('Building',esc([b.floors&&b.floors+' floors',b.yearBuilt&&'built '+b.yearBuilt,b.zoning].filter(Boolean).join(' · '))):''}
   ${n?row('DOB NOW',`${n.filings.length} filings · ${n.permits.length} permits`):''}${n?row('Violations',`<span class="${(n.ecb.open+n.dobOpen)?'t-bad':''}">${n.ecb.open} open ECB · ${n.dobOpen} open DOB</span>`):''}</div>
   ${jobs.length?(()=>{ const isOn=j=>!hid.has(j)&&per[j].on>0; const shown=jobs.filter(isOn); const off=jobs.length-shown.length;
@@ -1537,13 +1581,15 @@ function projSetupCard(pid,p,live){
         <div class="muted" style="font-size:12px;margin:0 0 6px">${vis.length} of ${jobs.length} job numbers${q?' match':''} · ${nOn} selected</div>`; })()}
       <div class="jp-list">${jobs.filter(j=>!S._jpVis||S._jpVis.includes(j)).map(j=>{const on=isOn(j);return `<button type="button" class="jprow${on?' on':''}${S.jpAsk==='one:'+j?' ask':''}${on&&jobLocked(pid,j)?' locked':''}" data-jobtog="${j}" data-pid="${pid}"${on&&jobLocked(pid,j)?' title="Selected by an admin. Only an admin can unselect it."':''}><span class="box">${on?'✓':''}</span><span class="mono">${j}</span><span class="jp-desc">${S.jpAsk==='one:'+j?'<b class="t-bad">Click again to hide this job number</b>':esc(label(j))}</span><small>${on&&(p.adminJobs||[]).includes(j)?'🔒 admin · ':''}${per[j].n} filing${per[j].n===1?'':'s'}</small></button>`;}).join('')||'<p class="empty" style="padding:14px">No job numbers match.</p>'}</div>
       <div class="row" style="justify-content:flex-end;margin-top:10px"><button type="button" class="btn pri" data-jobpopclose="1">Done</button></div></div>`:''}`; })():''}
+  ${trackBox(pid,p)}
   <div class="row" style="gap:8px;margin-top:10px"><button class="btn sm pri" data-act="nycPull" data-id="${pid}"${S.nycBusy===pid?' disabled':''}>${S.nycBusy===pid?'Pulling…':n?'Refresh NYC data':'Pull NYC data'}</button>${n?`<small class="muted">pulled ${fmtDT(n.pulledAt)}</small>`:''}</div></section>`;
 }
 function nycSection(pid,p,dis){
   const n=p.nyc; const m=recByJob(pid);
   const lnk=(num)=>{ const id=m[String(num).toUpperCase()]||m[jobBase(num)]; const r=id&&S.records[id]; return id?`<span style="white-space:nowrap"><label class="chk" title="Show this filing in Records and the dashboard"><input type="checkbox" data-show="${id}"${r&&r.recordStatus!=='Archived'?' checked':''}${dis?' disabled':''}> Show</label> <a href="#records" data-open="${id}" class="pill a">Open</a></span>`:''; };
   const b=n?.building;
-  return `<section class="sec" id="nycSec"><header><h3>Building &amp; DOB NOW data</h3><small style="color:var(--muted)">Enter the BIN, or the borough with block and lot, then pull. Data comes from NYC Open Data (DOB NOW filings and permits, ECB and DOB violations, PLUTO).</small></header>
+  return `<section class="sec"><header><h3>Job numbers you're tracking</h3><small style="color:var(--muted)">For job numbers you already have, even if DOB NOW doesn't show them yet.</small></header><div class="bd">${trackBox(pid,p,true)}</div></section>
+  <section class="sec" id="nycSec"><header><h3>Building &amp; DOB NOW data</h3><small style="color:var(--muted)">Enter the BIN, or the borough with block and lot, then pull. Data comes from NYC Open Data (DOB NOW filings and permits, ECB and DOB violations, PLUTO).</small></header>
   <div class="bd stack">
    <div class="fields"><label class="f">BIN<input id="ny_bin" type="text" inputmode="numeric" value="${esc(p.bin||'')}" placeholder="e.g. 1001280"${dis?' disabled':''}></label><label class="f">Borough<select id="ny_bor"${dis?' disabled':''}>${opts(lists('Borough'),p.borough)}</select></label><label class="f">Block<input id="ny_block" type="text" inputmode="numeric" value="${esc(p.block||'')}"${dis?' disabled':''}></label><label class="f">Lot<input id="ny_lot" type="text" inputmode="numeric" value="${esc(p.lot||'')}"${dis?' disabled':''}></label>
    <div style="align-self:end" class="row">${dis?'':`<button class="btn pri" data-act="nycSave" data-id="${pid}"${S.nycBusy===pid?' disabled':''}>${S.nycBusy===pid?'Pulling…':'Save and pull NYC data'}</button>`}</div></div>
@@ -1731,9 +1777,23 @@ function personFields(p={}){
   const ct=activeCts().map(([i,c])=>[i,c.name+' · '+coName(c.companyId)]);
   return `<label class="f">Development manager<select id="np_devMgr" data-p="devMgr">${opts(ct,p.devMgr)}</select></label><label class="f">GC / CM<select id="np_gc" data-p="gc">${opts(activeCos().map(([i,c])=>[i,c.name]),p.gc)}</select></label><label class="f">Project executive<select id="np_pe" data-p="pe">${opts(ct,p.pe)}</select></label><label class="f">Project manager<select id="np_pm" data-p="pm">${opts(ct,p.pm)}</select></label><label class="f">Tracker maintained by<select id="np_tb" data-p="trackerBy">${opts(ct,p.trackerBy)}</select></label>`;
 }
+// How the job is filed (from the architect's cover sheet): space, occupancy, code, construction class, zoning, category.
+const OCC_GROUPS=['A – Assembly','B – Business / Office','E – Educational','F – Factory','H – High hazard','I – Institutional','M – Mercantile','R-1 – Residential (transient)','R-2 – Residential (apartments)','R-3 – Residential (1–2 family)','S – Storage','U – Utility','Mixed use'];
+const CODE_YEARS=['1938 Code','1968 Code','2008 Code','2014 Code','2022 Code'];
+const CONSTR_CLASSES=['Class 1 – Fireproof','Class 2 – Fire-protected','Class 3 – Non-fireproof','Class 4 – Wood frame','Class 5 – Metal','Class 6 – Heavy timber','I-A','I-B','II-A','II-B','III-A','III-B','IV','V-A','V-B'];
+const PROJ_CATS=['Commercial interior fit-out / office renovation','Residential interior renovation','Gut renovation','Conversion (change of use)','Vertical / horizontal enlargement','New construction','Facade / exterior','MEP / sprinkler only','Demolition','Site / civil','Other'];
+function classFields(p,dis){ const d=dis?' disabled':''; const dl=(id,a)=>`<datalist id="${id}">${a.map(x=>`<option value="${esc(x)}">`).join('')}</datalist>`;
+  return `<label class="f">Floor / space<input type="text" data-p="space" value="${esc(p.space||'')}" placeholder="e.g. 29th floor – tenant name"${d}></label>
+  <label class="f">Occupancy group<input type="text" list="dlOcc" data-p="occupancy" value="${esc(p.occupancy||'')}" placeholder="e.g. B – Business / Office"${d}></label>
+  <label class="f">Building code<select data-p="codeYear"${d}>${opts(CODE_YEARS,p.codeYear||'')}</select></label>
+  <label class="f">Construction class<input type="text" list="dlCls" data-p="constrClass" value="${esc(p.constrClass||'')}" placeholder="e.g. Class 1 – Fireproof"${d}></label>
+  <label class="f">Zoning<input type="text" data-p="zoning" value="${esc(p.zoning||p.nyc?.building?.zoning||'')}" placeholder="e.g. C5-5 / LM"${d}></label>
+  <label class="f">Project category<input type="text" list="dlCat" data-p="category" value="${esc(p.category||'')}" placeholder="e.g. Commercial interior fit-out"${d}></label>
+  <label class="f">Change in use, egress or occupancy?<select data-p="useChange"${d}>${opts(['No','Yes'],p.useChange||'')}</select></label>
+  ${dl('dlOcc',OCC_GROUPS)}${dl('dlCls',CONSTR_CLASSES)}${dl('dlCat',PROJ_CATS)}`; }
 function vNewProject(){
   return `<button class="btn link" data-act="projBack">← Projects</button><h1>New project</h1><p class="lede">Name the job. The next screen is where you set its team and pick its permit slate.</p>
-  <form id="projForm" data-form="proj" class="card fields" style="max-width:900px"><label class="f">Project name<input id="np_name" type="text" data-p="name" data-cap="1" required></label><label class="f">Address<input id="np_addr" type="text" data-p="address" data-cap="1"></label><label class="f">Borough<select id="np_bor" data-p="borough">${opts(lists('Borough'),'')}</select></label><label class="f">Project type<select id="np_type" data-p="type">${opts(lists('Project Type'),'')}</select></label>${personFields()}<label class="f wide">Notes<textarea id="np_notes" data-p="notes"></textarea></label><div><button class="btn pri" type="submit">Create project</button></div></form>`;
+  <form id="projForm" data-form="proj" class="card fields" style="max-width:900px"><label class="f">Project name<input id="np_name" type="text" data-p="name" data-cap="1" required></label><label class="f">Address<input id="np_addr" type="text" data-p="address" data-cap="1"></label><label class="f">Borough<select id="np_bor" data-p="borough">${opts(lists('Borough'),'')}</select></label><label class="f">Project type<select id="np_type" data-p="type">${opts(lists('Project Type'),'')}</select></label>${classFields({},false)}${personFields()}<label class="f wide">Notes<textarea id="np_notes" data-p="notes"></textarea></label><div><button class="btn pri" type="submit">Create project</button></div></form>`;
 }
 // ---------- what this job needs (catalog tree filtered by the project's job type) ----------
 function jobNeedsData(p,rs){
@@ -1784,7 +1844,7 @@ function vProject(){
   const tr=trStatus(id);
   const stOpts=statuses().filter(s=>!['Not Started','Inspection Required','Inspection Scheduled','Inspection Failed','Inspection Passed','Renewal Required','Renewal Submitted'].includes(s));
   return `<button class="btn link" data-act="projBack">← Projects</button>
-  <div class="row" style="justify-content:space-between"><div><h1>${esc(p.name)}</h1><p class="lede">${esc([p.address,p.borough,p.type].filter(Boolean).join(' · '))}</p></div><button class="btn" data-go='${esc(JSON.stringify({project:[id],show:['Active','Queued','Archived']}))}'>Open in the records grid</button></div>
+  <div class="row" style="justify-content:space-between"><div><h1>${esc(p.name)}</h1><p class="lede">${esc([p.address,p.borough,p.type,p.space].filter(Boolean).join(' · '))}</p>${[p.occupancy,p.codeYear,p.constrClass,p.zoning,p.category].some(Boolean)?`<p class="muted" style="margin:-4px 0 0;font-size:12.5px">${esc([p.occupancy&&'Occupancy '+p.occupancy,p.codeYear,p.constrClass,p.zoning&&'Zoning '+p.zoning,p.category,p.useChange==='No'&&'No change in use, egress or occupancy'].filter(Boolean).join(' · '))}</p>`:''}</div><button class="btn" data-go='${esc(JSON.stringify({project:[id],show:['Active','Queued','Archived']}))}'>Open in the records grid</button></div>
   ${(()=>{ const {A,st,on}=p.type?jobNeedsData(p,rs):{A:new Set(),st:()=>'',on:{}}; const miss=[...A].filter(c=>st(c)==='miss').length; const {map}=computed(); const act=rs.filter(r=>r.recordStatus!=='Archived'); const over=act.filter(r=>map[r.id].dl.some(d=>d[0]==='overdue')).length;
     const tabs=[['needs','What this job needs',miss?`<span class="tbad">${miss} missing</span>`:''],['slate','The slate',`<span>${act.length}</span>`],['nyc','DOB & NYC data',''],['team','Team & details',`<span>${(p.team||[]).length}</span>`]];
     return `<div class="ptabs" role="tablist">${tabs.map(([k,l,b])=>`<button role="tab" aria-selected="${PT===k}" class="${PT===k?'on':''}" data-act="projTab" data-v="${k}">${l}${b}</button>`).join('')}${over?`<span class="ptwarn">${over} overdue</span>`:''}</div>`; })()}
@@ -1804,7 +1864,7 @@ function vProject(){
    ${rs.length?[...rs].sort((a,b)=>(a.recordStatus==='Archived')-(b.recordStatus==='Archived')).map(r=>`<div class="slate-item${r.recordStatus==='Archived'?' hid':''}"><label class="chk show" title="Show this item"><input type="checkbox" data-show="${r.id}"${r.recordStatus!=='Archived'?' checked':''}${dis?' disabled':''}><span>Show</span></label><span class="code">${esc(r.code)}</span><span><a href="#records" data-open="${r.id}">${esc(r.name)}</a><br><small style="color:var(--muted)">${esc(r.agency)}${r.kind==='Document'?' · Document':''}</small></span>${r.currentStatus==='Not Started'||dis?`<span class="pill ${r.currentStatus==='Not Started'?'q':'a'}">${esc(r.currentStatus)}</span>`:`<select id="ss_${r.id}" data-slstat="${r.id}">${opts(stOpts,r.currentStatus,null)}</select>`}<span>${r.currentStatus==='Not Started'&&!dis?`<button class="btn sm acc" data-act="start" data-id="${r.id}">Start</button>`:''}</span></div>`).join(''):'<p class="empty">Nothing on the slate yet.</p>'}</div></section>
   <section class="sec"><header><h3>Building department requirements</h3></header><div class="bd row" style="justify-content:space-between"><span><span class="pill">DOB</span> All TRs signed off <span class="pill">Computed</span></span><span class="pill ${tr.ok===true?'good':tr.ok===false?'warn':''}">${tr.label}</span></div><div class="bd" style="padding-top:0"><small style="color:var(--muted)">DOB won't close a job until its special inspections are complete. This reads the TR items on the slate every time the page loads; it turns satisfied when every TR has a Final received.</small></div></section>
   ${dis?'':`<section class="sec"><header><h3>Add a document line item</h3><small style="color:var(--muted)">A survey, an asbestos report, a stamped set: anything the job must produce gets its own line and can be a prerequisite for a permit.</small></header><div class="bd fields"><label class="f">Name<input id="dlName" type="text"></label><label class="f">Agency (optional)<select id="dlAg">${opts(lists('Agency'),'')}</select></label><label class="f">Category<select id="dlCat">${opts(lists('Permit Category'),'')}</select></label><div style="align-self:end"><button class="btn" data-act="docAdd">Add document</button></div></div></section>`}`)()}
-  ${PT!=='team'?'':(()=>`  <details class="sec" open><summary style="padding:10px 14px;cursor:pointer"><b>Project details</b></summary><form id="projEdit" data-form="projEdit" class="bd fields"><label class="f">Project name<input id="pe_name" type="text" data-p="name" value="${esc(p.name)}" data-cap="1"${dis?' disabled':''}></label><label class="f">Address<input id="pe_addr" type="text" data-p="address" value="${esc(p.address)}" data-cap="1"${dis?' disabled':''}></label><label class="f">Borough<select id="pe_bor" data-p="borough"${dis?' disabled':''}>${opts(lists('Borough'),p.borough)}</select></label><label class="f">BIN<input id="pe_bin" type="text" inputmode="numeric" data-p="bin" value="${esc(p.bin||'')}"${dis?' disabled':''}></label><label class="f">Block<input id="pe_block" type="text" inputmode="numeric" data-p="block" value="${esc(p.block||'')}"${dis?' disabled':''}></label><label class="f">Lot<input id="pe_lot" type="text" inputmode="numeric" data-p="lot" value="${esc(p.lot||'')}"${dis?' disabled':''}></label><label class="f">Project type<select id="pe_type" data-p="type"${dis?' disabled':''}>${opts(lists('Project Type'),p.type)}</select></label><label class="f">Status<select id="pe_st" data-p="status"${dis?' disabled':''}>${opts(['Active','Archived'],p.status||'Active',null)}</select></label>${personFields(p)}<label class="f wide">Notes<textarea id="pe_notes" data-p="notes"${dis?' disabled':''}>${esc(p.notes)}</textarea></label>${dis?'':'<div><button class="btn pri" type="submit">Save project</button></div>'}</form></details>`)()}
+  ${PT!=='team'?'':(()=>`  <details class="sec" open><summary style="padding:10px 14px;cursor:pointer"><b>Project details</b></summary><form id="projEdit" data-form="projEdit" class="bd fields"><label class="f">Project name<input id="pe_name" type="text" data-p="name" value="${esc(p.name)}" data-cap="1"${dis?' disabled':''}></label><label class="f">Address<input id="pe_addr" type="text" data-p="address" value="${esc(p.address)}" data-cap="1"${dis?' disabled':''}></label><label class="f">Borough<select id="pe_bor" data-p="borough"${dis?' disabled':''}>${opts(lists('Borough'),p.borough)}</select></label><label class="f">BIN<input id="pe_bin" type="text" inputmode="numeric" data-p="bin" value="${esc(p.bin||'')}"${dis?' disabled':''}></label><label class="f">Block<input id="pe_block" type="text" inputmode="numeric" data-p="block" value="${esc(p.block||'')}"${dis?' disabled':''}></label><label class="f">Lot<input id="pe_lot" type="text" inputmode="numeric" data-p="lot" value="${esc(p.lot||'')}"${dis?' disabled':''}></label><label class="f">Project type<select id="pe_type" data-p="type"${dis?' disabled':''}>${opts(lists('Project Type'),p.type)}</select></label>${classFields(p,dis)}<label class="f">Status<select id="pe_st" data-p="status"${dis?' disabled':''}>${opts(['Active','Archived'],p.status||'Active',null)}</select></label>${personFields(p)}<label class="f wide">Notes<textarea id="pe_notes" data-p="notes"${dis?' disabled':''}>${esc(p.notes)}</textarea></label>${dis?'':'<div><button class="btn pri" type="submit">Save project</button></div>'}</form></details>`)()}
   </div>`;
 }
 
@@ -2172,6 +2232,32 @@ async function renameCascade(listName,from,to){
 async function cfgUpdate(patch){ return put('config','main',patch,true); }
 
 const ACT={
+  async trackJob(a){ const pid=a.dataset.id; const p=S.projects[pid]; if(!p) return;
+    const inp=$('#tj_num_'+pid), noteEl=$('#tj_note_'+pid); const {out,bad}=parseJobs(inp?.value,(noteEl?.value||'').trim());
+    if(bad.length||!out.length){ toast(bad.length?`Can't read: ${bad.join(', ')}. Use DOB NOW job numbers like M01234567-I1, then -S1, -S2…`:'Enter a DOB NOW job number, like M01234567-I1.'); inp?.focus(); return; }
+    const now=new Date().toISOString(); const t=[...(p.trackedJobs||[])]; const hid=new Set(p.hiddenJobs||[]); const adm=new Set(p.adminJobs||[]); const fresh=[]; let skipped=0;
+    for(const {job,note} of out){ if(t.some(x=>x.job===job)){ skipped++; continue; } const base=jobBase(job);
+      const have=recs().find(r=>r.projectId===pid&&[r.officialId,r.applicationNo].some(v=>normJob(v)===job));
+      const onDob=(p.nyc?.filings||[]).some(f=>normJob(f.n)===job||(job===base&&jobBase(f.n)===base));
+      t.push({job,note,addedAt:now,by:uid||'',...(onDob||have?.dobStatus?{foundAt:now}:{})}); hid.delete(base); if(isAdmin()) adm.add(base); fresh.push({job,note,have,onDob}); }
+    if(!fresh.length){ toast(skipped===1?out[0].job+' is already being tracked.':'Those job numbers are already being tracked.'); return; }
+    if(!await put('projects',pid,{trackedJobs:t,hiddenJobs:[...hid],...(isAdmin()?{adminJobs:[...adm]}:{}),...stamp()},true)) return;
+    for(const {job,note,have} of fresh){ const base=jobBase(job);
+      if(!have){ const nid=uidGen();
+        const rec={projectId:pid,catalogCode:'',code:nextCode(pid,'DOB'),name:`${note||'DOB filing'} — ${job}`,autoName:!note,agency:'DOB',category:'Construction Filing',kind:'Permit',
+          recordStatus:'Active',currentStatus:'Submitted',description:'Job number entered by hand. Waiting for DOB NOW data.',officialId:job,jobNo:base,bin:p.bin||'',
+          source:'tracked',waitingDob:true,fields:NYC_FIELDS,setup:setupFrom(NYC_FIELDS),override:false,bicCategory:'Agency Reviewer',inspections:[],deps:[],
+          history:[H('Created',{note:'Job number entered to track: '+job+(note?' ('+note+')':'')})],createdAt:now,createdBy:uid||'',...stamp()};
+        S.records[nid]=rec; CMP=null; await put('records',nid,rec); }
+      else if(have.recordStatus==='Archived') await recUpdate(have.id,{recordStatus:'Active',hiddenOnProject:false},[H('Status changed',{field:'recordStatus',from:'Archived',to:'Active',note:'Tracked job '+job})]); }
+    if(inp) inp.value=''; if(noteEl) noteEl.value='';
+    const list=fresh.map(x=>x.job).join(', '); const need=fresh.some(x=>!x.onDob);
+    toast(`Tracking ${list}.${skipped?` ${skipped} already tracked.`:''}${need?' Checking DOB NOW now…':''}`); CMP=null; render();
+    if(need){ await pullNyc(pid,true); const tj=S.projects[pid]?.trackedJobs||[]; const got=fresh.filter(x=>tj.find(y=>y.job===x.job)?.foundAt).length;
+      toast(got===fresh.length?`All ${got} found on DOB NOW. Their records are filled in.`:`${got} of ${fresh.length} found on DOB NOW. The rest stay on the project and update by themselves once DOB has them.`); } },
+  async untrackJob(a){ const pid=a.dataset.id, job=a.dataset.job; const p=S.projects[pid]; if(!p) return;
+    if(S.tjAsk!==pid+job){ S.tjAsk=pid+job; toast(`Click ✕ on ${job} again to stop tracking it. Its record stays.`); setTimeout(()=>{ if(S.tjAsk===pid+job) S.tjAsk=null; },6000); return; }
+    S.tjAsk=null; await put('projects',pid,{trackedJobs:(p.trackedJobs||[]).filter(x=>x.job!==job),...stamp()},true); toast(`Stopped tracking ${job}. Its record is still on the project.`); render(); },
   async nycPull(a){ await pullNyc(a.dataset.id); },
   async nycSave(a){ const id=a.dataset.id; const d={bin:$('#ny_bin').value.trim(),borough:$('#ny_bor').value,block:$('#ny_block').value.trim(),lot:$('#ny_lot').value.trim()}; if(await put('projects',id,{...d,...stamp()},true)){ Object.assign(S.projects[id],d); await pullNyc(id); } },
   pdBackup(){ const d=window.PD_STORE.exportAll(); const name='Permit Desk backup '+new Date().toISOString().slice(0,10)+'.json'; downloads.save({filename:name,data:JSON.stringify(d)}); toast('Backup downloaded'); },
